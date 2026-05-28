@@ -5,16 +5,16 @@ services:
     image: pgvector/pgvector:pg16
     container_name: maria_faq_db
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:}
-      POSTGRES_DB: ${POSTGRES_DB:}
+      POSTGRES_USER: ${POSTGRES_USER:-maria}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-maria123}
+      POSTGRES_DB: ${POSTGRES_DB:-maria_faq}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:} -d ${POSTGRES_DB:}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maria} -d ${POSTGRES_DB:-maria_faq}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -27,8 +27,8 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:}:${POSTGRES_PASSWORD:}@db:5432/${POSTGRES_DB:}
-      DATABASE_URL_SYNC: postgresql://${POSTGRES_USER:}:${POSTGRES_PASSWORD:}@db:5432/${POSTGRES_DB:}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-maria}:${POSTGRES_PASSWORD:-maria123}@db:5432/${POSTGRES_DB:-maria_faq}
+      DATABASE_URL_SYNC: postgresql://${POSTGRES_USER:-maria}:${POSTGRES_PASSWORD:-maria123}@db:5432/${POSTGRES_DB:-maria_faq}
       BACKEND_URL: http://backend:8000
     ports:
       - "8000:8000"
