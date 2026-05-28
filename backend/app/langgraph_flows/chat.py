@@ -1,46 +1,33 @@
-"""LangGraph Chat Pipeline — ReAct agent com tool calling correto.
+"""LangGraph Chat Pipeline — ReAct agent com PIIMiddleware oficial (LangChain 1.x).
 
-Padrão: ReAct (Reasoning + Acting) com ToolNode do LangGraph prebuilt.
+Padrão: ReAct (Reasoning + Acting) com create_agent do LangChain 1.x.
+
+PII Protection (CPF) — camada dupla:
+  1. pii_middleware.py (primária, reversível):
+       CPF → [CPF_N] + mapa token→CPF em memória (ContextVar)
+       Garante que tool calls possam resolver o CPF real para chamar a API
+  2. PIIMiddleware oficial (secundária, langchain.agents.middleware):
+       Safety net nos inputs/outputs do LLM — captura qualquer CPF que escape
+       a redação primária; usa strategy="redact" com detector regex de CPF
 
 Flow:
-  setup_context ──[bloqueado]──────────────────────────▶ finalize ──▶ END
-       │
-       ▼ [não bloqueado]
-     agent ──[tool_calls]──▶ tools ──(loop)──▶ agent
-       │
-       │ [sem tool_calls → resposta final]
-       ▼
-    finalize ──▶ END
-
-Tool:
-  consultar_pedido_por_cpf:
-    → Chama GET /api/orders/{cpf} via httpx
-    → NUNCA consulta o banco diretamente
-    → O LLM decide quando e se chamar (bind_tools + tool_calls)
-
-Guardrails:
-  1. Heurístico (regex, zero custo) — em setup_context
-  2. REGRAS ABSOLUTAS — hardcoded no system prompt, imutáveis
-
-PII Protection (CPF):
-  O CPF nunca trafega para a API da OpenAI. Fluxo:
-    1. setup_context redige o CPF do user_message → [CPF_1]
-    2. O LLM opera apenas com tokens [CPF_N]
-    3. O tool restaura [CPF_N] → CPF real via ContextVar (thread-safe)
-    4. finalize restaura tokens na resposta final exibida ao usuário
-    5. O histórico de sessão é persistido com tokens (nunca CPF real)
+  run_chat()
+    ├── Heuristic guardrail (bloqueia imediatamente se inválido)
+    ├── pii_middleware.redact()        — CPF → [CPF_N], armazena mapa
+    ├── _get_voice_tone() + RAG        — prompt dinâmico
+    ├── [SystemMessage, *history, HumanMessage(redacted)]
+    ├── create_agent + PIIMiddleware   — ReAct loop com tool calling
+    ├── pii_middleware.restore_all()   — devolve CPF real ao usuário
+    └── _persist_to_session()          — histórico sempre com tokens
 """
 from __future__ import annotations
 
-from typing import Annotated, TypedDict
-
 import httpx
+from langchain.agents import create_agent
+from langchain.agents.middleware import PIIMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
-from langgraph.graph import StateGraph, END
-from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode, tools_condition
 
 from app.core.config import settings
 from app.core.database import get_pool
@@ -64,23 +51,6 @@ def _persist_to_session(session_id: str, human: HumanMessage, ai: AIMessage) -> 
     # Keep last 20 messages (10 turns) to avoid context overflow
     if len(mem) > 20:
         _session_memory[session_id] = mem[-20:]
-
-
-# ── State ─────────────────────────────────────────────────────────────────────
-
-class ChatState(TypedDict):
-    session_id: str
-    user_message: str
-    # Versão redaída do user_message (CPF substituído por [CPF_N]).
-    # É este campo que vai para o LLM e para o histórico de sessão.
-    redacted_user_message: str
-    # add_messages reducer: returned lists are APPENDED, not replaced
-    messages: Annotated[list[BaseMessage], add_messages]
-    voice_tone: str
-    rag_context: str
-    response: str
-    intent: str
-    is_blocked: bool
 
 
 # ── Tool definition ───────────────────────────────────────────────────────────
@@ -150,14 +120,37 @@ async def consultar_pedido_por_cpf(cpf: str) -> str:
 
 TOOLS = [consultar_pedido_por_cpf]
 
-# ── LLM with tools bound ──────────────────────────────────────────────────────
+# ── PIIMiddleware (camada secundária de proteção) ─────────────────────────────
+# Safety net para qualquer CPF que escape a redação primária do pii_middleware.py.
+# strategy="redact" → CPF detectado vira [REDACTED_cpf] no stream LLM.
+# apply_to_input:       captura CPF nas mensagens do usuário antes do LLM
+# apply_to_output:      captura CPF nos outputs do LLM (texto + tool call args)
+# apply_to_tool_results: captura CPF em respostas de ferramentas
 
-def _get_llm_with_tools() -> ChatOpenAI:
-    return ChatOpenAI(
-        model=settings.openai_chat_model,
-        openai_api_key=settings.openai_api_key,
-        temperature=0.3,
-    ).bind_tools(TOOLS)
+_cpf_pii_middleware = PIIMiddleware(
+    "cpf",
+    detector=r'\b\d{3}[\.\s]?\d{3}[\.\s]?\d{3}[\-\.\s]?\d{2}\b',
+    strategy="redact",
+    apply_to_input=True,
+    apply_to_output=True,
+    apply_to_tool_results=True,
+)
+
+# ── Agent (criado lazily para garantir que settings esteja carregado) ─────────
+
+_chat_agent = None
+
+
+def _get_chat_agent():
+    global _chat_agent
+    if _chat_agent is None:
+        llm = ChatOpenAI(
+            model=settings.openai_chat_model,
+            openai_api_key=settings.openai_api_key,
+            temperature=0.3,
+        )
+        _chat_agent = create_agent(llm, TOOLS, middleware=[_cpf_pii_middleware])
+    return _chat_agent
 
 
 # ── DB helpers ────────────────────────────────────────────────────────────────
@@ -188,31 +181,30 @@ Para consultar pedidos de um cliente, use a ferramenta `consultar_pedido_por_cpf
 Se o cliente quiser saber sobre um pedido mas não informou o CPF, peça educadamente."""
 
 
-# ── Nodes ─────────────────────────────────────────────────────────────────────
+# ── Main entrypoint ───────────────────────────────────────────────────────────
 
-async def setup_context(state: ChatState) -> dict:
-    """Heuristic guardrail + voice tone + RAG. Builds the initial message list."""
+async def run_chat(session_id: str, user_message: str) -> dict:
+    """Main entrypoint used by API routes and the Telegram bot."""
 
     # 1. Fast heuristic check (regex, zero LLM cost)
-    heuristic = check_heuristic(state["user_message"], context="user_message")
+    heuristic = check_heuristic(user_message, context="user_message")
     if heuristic.blocked:
         return {
-            "is_blocked": True,
-            "intent": "BLOCKED",
-            "redacted_user_message": state["user_message"],
             "response": (
                 "Desculpe, não consigo processar essa mensagem. "
                 "Se precisar de ajuda com a farmácia, é só perguntar! 😊"
             ),
+            "intent": "BLOCKED",
         }
 
-    # 2. PII redaction: substitui CPF por [CPF_N] antes de qualquer chamada ao LLM
-    redacted_message = pii_middleware.redact(state["session_id"], state["user_message"])
+    # 2. PII: redação primária — CPF → [CPF_N], armazena mapa token→CPF
+    # ContextVar é thread-safe em asyncio — cada coroutine tem seu próprio contexto.
+    pii_middleware.current_session_id.set(session_id)
+    redacted_message = pii_middleware.redact(session_id, user_message)
 
-    # 3. Fetch voice tone + RAG context (both needed for system prompt)
-    # RAG usa a mensagem original para melhor qualidade semântica no embedding
+    # 3. Fetch voice tone + RAG context (RAG usa mensagem original p/ melhor embedding)
     voice_tone = await _get_voice_tone()
-    query_emb = await embed_query(state["user_message"])
+    query_emb = await embed_query(user_message)
     chunks = await search_similar_chunks(query_emb)
     rag_context = (
         "\n\n---\n\n".join(f"[{c['filename']}]\n{c['content']}" for c in chunks)
@@ -220,131 +212,45 @@ async def setup_context(state: ChatState) -> dict:
         else "Nenhuma informação específica encontrada na base de conhecimento."
     )
 
-    # 4. Build message list: [SystemMessage, ...session history..., HumanMessage(redacted)]
+    # 4. Monta lista de mensagens: sistema + histórico + nova mensagem redaída
     system_prompt = _build_system_prompt(voice_tone, rag_context)
-    session_history = get_session_messages(state["session_id"])
+    session_history = get_session_messages(session_id)
     initial_messages: list[BaseMessage] = [
         SystemMessage(content=system_prompt),
-        *session_history[-10:],      # last 5 turns (10 messages)
-        HumanMessage(content=redacted_message),  # CPF substituído por token
+        *session_history[-10:],       # last 5 turns (10 messages)
+        HumanMessage(content=redacted_message),  # CPF já substituído por token
     ]
 
-    return {
-        "messages": initial_messages,
-        "voice_tone": voice_tone,
-        "rag_context": rag_context,
-        "redacted_user_message": redacted_message,
-        "is_blocked": False,
-        "intent": "FAQ",
-    }
+    # 5. Executa o agente (ReAct loop) com PIIMiddleware como camada secundária
+    result = await _get_chat_agent().ainvoke({"messages": initial_messages})
 
-
-async def agent(state: ChatState) -> dict:
-    """Call LLM with tools bound. The model decides IF and WHEN to call tools."""
-    llm = _get_llm_with_tools()
-    response = await llm.ainvoke(state["messages"])
-    return {"messages": [response]}
-
-
-def finalize(state: ChatState) -> dict:
-    """Extract final text response and persist the turn to session memory."""
-    if state.get("is_blocked"):
-        return {"response": state.get("response", ""), "intent": "BLOCKED"}
-
-    # Find the last AIMessage WITHOUT tool_calls (the final answer to the user)
+    # 6. Extrai resposta final: último AIMessage sem tool_calls
+    all_messages: list[BaseMessage] = result["messages"]
     final_ai: AIMessage | None = None
-    for msg in reversed(state["messages"]):
+    for msg in reversed(all_messages):
         if isinstance(msg, AIMessage) and not msg.tool_calls:
             final_ai = msg
             break
 
-    response_text = final_ai.content if final_ai else "Desculpe, não consegui processar sua solicitação."
+    response_text = (
+        final_ai.content if final_ai else "Desculpe, não consegui processar sua solicitação."
+    )
 
-    # Detect intent: if any AIMessage had tool_calls, it was a CONSULTA_PEDIDO
+    # 7. Detecta intent: se algum AIMessage chamou ferramenta → CONSULTA_PEDIDO
     intent = "FAQ"
-    for msg in state["messages"]:
+    for msg in all_messages:
         if isinstance(msg, AIMessage) and msg.tool_calls:
             intent = "CONSULTA_PEDIDO"
             break
 
-    # ── PII: restaura tokens na resposta antes de exibir ao usuário ──────────
-    # O LLM pode ter incluído [CPF_N] na resposta; substituímos pelo CPF real.
-    session_id = state["session_id"]
+    # 8. PII: restaura tokens na resposta antes de exibir ao usuário
     user_facing_response = pii_middleware.restore_all(session_id, response_text)
 
-    # ── Persiste no histórico de sessão com a versão REDAÍDA ─────────────────
-    # O histórico com tokens garante que o CPF real não apareça em turnos futuros.
-    redacted_human = state.get("redacted_user_message") or state["user_message"]
+    # 9. Persiste no histórico com tokens (nunca CPF real)
     _persist_to_session(
         session_id,
-        HumanMessage(content=redacted_human),   # [CPF_N] — seguro para o LLM
-        AIMessage(content=response_text),         # versão com token (se houver)
+        HumanMessage(content=redacted_message),   # [CPF_N] — seguro para o LLM
+        AIMessage(content=response_text),           # versão com token (se houver)
     )
 
     return {"response": user_facing_response, "intent": intent}
-
-
-# ── Routing ───────────────────────────────────────────────────────────────────
-
-def route_after_setup(state: ChatState) -> str:
-    return "finalize" if state.get("is_blocked") else "agent"
-
-
-# ── Graph ─────────────────────────────────────────────────────────────────────
-
-_tool_node = ToolNode(TOOLS)
-
-
-def build_chat_graph():
-    g = StateGraph(ChatState)
-    g.add_node("setup_context", setup_context)
-    g.add_node("agent", agent)
-    g.add_node("tools", _tool_node)
-    g.add_node("finalize", finalize)
-
-    g.set_entry_point("setup_context")
-
-    # After setup: blocked → finalize, otherwise → agent
-    g.add_conditional_edges(
-        "setup_context",
-        route_after_setup,
-        {"agent": "agent", "finalize": "finalize"},
-    )
-
-    # Standard ReAct loop:
-    #   agent → tools (if LLM returned tool_calls)
-    #   agent → finalize (if LLM returned a final answer)
-    g.add_conditional_edges(
-        "agent",
-        tools_condition,           # from langgraph.prebuilt — checks for tool_calls
-        {"tools": "tools", END: "finalize"},
-    )
-
-    # After tool execution → back to agent (LLM sees the ToolMessage and answers)
-    g.add_edge("tools", "agent")
-    g.add_edge("finalize", END)
-
-    return g.compile()
-
-
-chat_graph = build_chat_graph()
-
-
-async def run_chat(session_id: str, user_message: str) -> dict:
-    """Main entrypoint used by API routes and the Telegram bot."""
-    # ── PII: seta o session_id no ContextVar para que o tool possa acessá-lo ──
-    # ContextVar é thread-safe em asyncio — cada coroutine tem seu próprio contexto.
-    pii_middleware.current_session_id.set(session_id)
-
-    result = await chat_graph.ainvoke({
-        "session_id": session_id,
-        "user_message": user_message,
-        "redacted_user_message": "",  # preenchido em setup_context
-        "messages": [],
-        "voice_tone": "",
-        "rag_context": "",
-        "response": "",
-        "intent": "FAQ",
-        "is_blocked": False,
-    })
-    return {"response": result["response"], "intent": result["intent"]}
